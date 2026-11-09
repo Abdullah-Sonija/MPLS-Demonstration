@@ -338,9 +338,17 @@ details.gen .card-b{padding-top:0}
       </div>
       <div class="grid2">
         <div class="field"><span class="lbl">Forwarding mode</span>
-          <div class="seg" id="modeSeg"><button aria-pressed="true" data-v="mpls" onclick="setSeg('modeSeg',this)">MPLS</button><button aria-pressed="false" data-v="ip" onclick="setSeg('modeSeg',this)">Plain IP</button></div>
+          <div class="seg" id="modeSeg"><button aria-pressed="true" data-v="mpls" onclick="setSeg('modeSeg',this)">MPLS</button><button aria-pressed="false" data-v="ip" onclick="setSeg('modeSeg',this)">Plain IP</button><button aria-pressed="false" data-v="vpn" onclick="setSeg('modeSeg',this)">L3VPN</button></div>
         </div>
         <div class="field"><label for="ttl">Starting TTL</label><input id="ttl" type="number" min="1" max="255" value="64"></div>
+      </div>
+      <div class="grid2" style="margin-top:10px" id="vpnRow" hidden>
+        <div class="field" style="grid-column:1/-1"><label for="vrfSel">Customer VRF (Multi-Tenant Overlapping Subnet)</label>
+          <select id="vrfSel">
+            <option value="RED">Customer RED (Subnet 192.168.2.0/24)</option>
+            <option value="BLUE">Customer BLUE (Subnet 192.168.2.0/24 Overlapping)</option>
+          </select>
+        </div>
       </div>
       <div class="grid2" style="margin-top:10px">
         <div class="field" style="grid-column:1/-1"><label for="tcSel">Traffic class (QoS / EXP)</label>
@@ -822,6 +830,16 @@ function stepHop(dir){
   paintUpTo(play,i)
 }
 async function sendPacket(){
+  const m=mode()
+  if(m==='vpn'){
+    const vrf = $('vrfSel') ? $('vrfSel').value : 'RED'
+    const res = await api('/api/vpn/send', {src_pe: $('src').value, vrf: vrf, dst_ip: '192.168.2.5', ttl: $('ttl').value})
+    if(res.error){fail(res.error);return}
+    log(`L3VPN Packet (${vrf} to 192.168.2.5): Outer Transport Label ${res.outer_transport_label}, Inner VPN Label ${res.inner_vpn_label} · Delivered across backbone`,'ok')
+    showTrace(res);setTab('trace')
+    await animate(res)
+    return
+  }
   const tcVal = $('tcSel') ? $('tcSel').value : 'BEST_EFFORT'
   const res=await api('/api/send',{src:$('src').value,dst:$('dst').value,ttl:$('ttl').value,traffic_class:tcVal})
   if(res.error){fail(res.error);return}

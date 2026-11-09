@@ -83,3 +83,4 @@ def test_rsvp_forwarding_and_teardown():
     # Traffic should revert to shortest path (R1-R2-R3-R4)
     pkt_res2 = net.send('R1', '10.0.4.5', mode='mpls', use_te=True)
     assert pkt_res2['path'] == ['R1', 'R2', 'R3', 'R4']
+

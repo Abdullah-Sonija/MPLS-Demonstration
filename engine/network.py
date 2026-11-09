@@ -2,6 +2,7 @@ import time
 import random
 import networkx as nx
 from .models import Router, Packet, MPLSHeader, RouterInterfaceQueue, RSVPTunnel, IMPLICIT_NULL
+from .vpn import VRF, MPBGPManager
 class Network:
     def __init__(self):
         self.graph=nx.Graph()
@@ -13,6 +14,7 @@ class Network:
         self.timeline=[]
         self._te_label=100
         self._rsvp_label=300
+        self.bgp_manager=MPBGPManager()
     def add_router(self,name,prefix):
         self.routers[name]=Router(name,prefix)
         self.graph.add_node(name)
@@ -488,6 +490,176 @@ class Network:
             'rsvp_tunnels':[t.to_dict() for t in self.rsvp_tunnels.values()],
             'timeline':self.timeline,
         }
+    def setup_sample_l3vpn(self):
+        """Sets up a realistic RFC 4364 BGP/MPLS L3VPN topology with two tenants:
+        - Customer RED: Sites at R1 and R4 (using subnet 192.168.1.0/24)
+        - Customer BLUE: Sites at R1 and R4 (also using overlapping subnet 192.168.1.0/24)
+        """
+        if 'R1' not in self.routers or 'R4' not in self.routers:
+            return False
+        
+        self.bgp_manager = MPBGPManager()
+
+        # Customer RED on R1 and R4
+        vrf_red_r1 = self.routers['R1'].create_vrf('RED', rd='65000:1', export_rt=['65000:100'], import_rt=['65000:100'])
+        vrf_red_r1.add_interface('CE_Red_Site1', '192.168.1.0/24')
+        vrf_red_r4 = self.routers['R4'].create_vrf('RED', rd='65000:1', export_rt=['65000:100'], import_rt=['65000:100'])
+        vrf_red_r4.add_interface('CE_Red_Site2', '192.168.2.0/24')
+
+        # Customer BLUE on R1 and R4 with identical overlapping subnet
+        vrf_blue_r1 = self.routers['R1'].create_vrf('BLUE', rd='65000:2', export_rt=['65000:200'], import_rt=['65000:200'])
+        vrf_blue_r1.add_interface('CE_Blue_Site1', '192.168.1.0/24')
+        vrf_blue_r4 = self.routers['R4'].create_vrf('BLUE', rd='65000:2', export_rt=['65000:200'], import_rt=['65000:200'])
+        vrf_blue_r4.add_interface('CE_Blue_Site2', '192.168.2.0/24')
+
+        # Advertise through MP-BGP
+        self.bgp_manager.advertise_vrf_routes('R1', vrf_red_r1, self.routers['R1'].vpn_labels)
+        self.bgp_manager.advertise_vrf_routes('R4', vrf_red_r4, self.routers['R4'].vpn_labels)
+        self.bgp_manager.advertise_vrf_routes('R1', vrf_blue_r1, self.routers['R1'].vpn_labels)
+        self.bgp_manager.advertise_vrf_routes('R4', vrf_blue_r4, self.routers['R4'].vpn_labels)
+
+        # Distribute based on Route Targets (RT)
+        self.bgp_manager.distribute_routes(self.routers)
+        return True
+
+    def send_vpn(self, src_pe, vrf_name, dst_ip, ttl=64):
+        """Sends a customer packet across the MPLS backbone using a 2-level label stack:
+        [Outer Transport Label (LDP to Egress PE), Inner VPN Label (Target Customer VRF)]
+        """
+        vrf_name = vrf_name.upper()
+        if src_pe not in self.routers:
+            return {'delivered': False, 'reason': f"Unknown PE {src_pe}"}
+        pe = self.routers[src_pe]
+        if vrf_name not in pe.vrfs:
+            return {'delivered': False, 'reason': f"VRF {vrf_name} not configured on {src_pe}"}
+        
+        vrf = pe.vrfs[vrf_name]
+        # VRF route lookup for destination IP
+        import ipaddress
+        addr = ipaddress.ip_address(dst_ip)
+        matched_route = None
+        for prefix, entry in vrf.routes.items():
+            net = ipaddress.ip_network(prefix)
+            if addr in net:
+                matched_route = entry
+                break
+        
+        if not matched_route:
+            return {'delivered': False, 'reason': f"No route to {dst_ip} in VRF {vrf_name}"}
+
+        egress_pe = matched_route.get('next_hop_pe')
+        if not egress_pe:
+            # Local delivery on the same PE
+            return {
+                'delivered': True,
+                'path': [src_pe],
+                'hops': [{'router': src_pe, 'action': 'local-vrf-deliver', 'vrf': vrf_name, 'labels': []}],
+                'cost': 0,
+                'mode': 'vpn'
+            }
+
+        inner_vpn_label = matched_route['vpn_label']
+        # Find outer transport route to egress PE's prefix
+        egress_prefix = self.routers[egress_pe].prefix
+        fec_entry = pe.routing_table.get(egress_prefix)
+        if not fec_entry:
+            return {'delivered': False, 'reason': f"No transport route from {src_pe} to egress PE {egress_pe}"}
+        
+        nh, dist = fec_entry
+        outer_transport_label = pe.ftn.get(egress_prefix, ('push', 16, nh))[1]
+
+        # Construct packet with 2-level label stack
+        pkt = Packet(src_pe, dst_ip, ttl=ttl)
+        # 1. Push Inner VPN Label (Bottom of stack, S=1)
+        inner_hdr = pkt.push_label(label=inner_vpn_label, tc=0, ttl=pkt.ttl)
+        inner_hdr.s = 1
+        # 2. Push Outer Transport Label (Top of stack, S=0)
+        outer_hdr = pkt.push_label(label=outer_transport_label, tc=0, ttl=pkt.ttl)
+        outer_hdr.s = 0
+
+        hops = []
+        current = src_pe
+        hops.append({
+            'router': current,
+            'action': 'vpn-ingress-push-2-labels',
+            'vrf': vrf_name,
+            'outer_label': outer_transport_label,
+            'inner_label': inner_vpn_label,
+            'labels': [h.label for h in pkt.labels],
+            'next_hop': nh,
+            'ttl': pkt.ttl
+        })
+        current = nh
+
+        # Traverse core LSRs (Core LSRs only inspect top outer label!)
+        while True:
+            r = self.routers[current]
+            pkt.ttl -= 1
+            if current == egress_pe:
+                # Arrived at Egress PE: Outer transport label has already been popped (via PHP) or is popped here
+                # Egress PE pops outer label if present
+                if len(pkt.labels) > 1:
+                    pkt.pop_label()
+                # Inspect inner VPN label
+                active_inner = pkt.labels[-1].label if pkt.labels else inner_vpn_label
+                vpn_info = r.vpn_labels.get(active_inner)
+                pkt.pop_label() # Pop inner label
+                hops.append({
+                    'router': current,
+                    'action': 'vpn-egress-demux-and-deliver',
+                    'inner_label': active_inner,
+                    'vrf': vpn_info.get('vrf') if vpn_info else vrf_name,
+                    'interface': vpn_info.get('interface') if vpn_info else 'CE',
+                    'labels': [],
+                    'next_hop': None,
+                    'ttl': pkt.ttl
+                })
+                break
+            else:
+                # Core transit router: Only swaps outer transport label
+                top_label = pkt.labels[-1].label
+                entry = r.lfib.get(top_label)
+                if not entry:
+                    # Forward along shortest path if explicit lfib not found
+                    fec_e = r.routing_table.get(egress_prefix)
+                    if not fec_e:
+                        return {'delivered': False, 'reason': f"Transport drop at {current}"}
+                    next_r = fec_e[0]
+                    next_out = r.ftn.get(egress_prefix, ('swap', top_label, next_r))[1]
+                    action = 'swap'
+                else:
+                    action, next_out, next_r, fec = entry
+
+                if action == 'pop':
+                    pkt.pop_label() # Penultimate Hop Popping for outer transport label!
+                else:
+                    pkt.labels[-1].label = next_out if next_out is not None else top_label
+
+                hops.append({
+                    'router': current,
+                    'action': f"core-{action}-outer-label",
+                    'outer_label': next_out,
+                    'inner_label': inner_vpn_label, # Untouched!
+                    'labels': [h.label for h in pkt.labels],
+                    'next_hop': next_r,
+                    'ttl': pkt.ttl
+                })
+                current = next_r
+
+        path = [h['router'] for h in hops]
+        cost = sum(self.graph[a][b]['cost'] for a, b in zip(path, path[1:])) if len(path) > 1 else 0
+        return {
+            'delivered': True,
+            'vrf': vrf_name,
+            'dst_ip': dst_ip,
+            'path': path,
+            'cost': cost,
+            'hops': hops,
+            'two_label_stack': True,
+            'inner_vpn_label': inner_vpn_label,
+            'outer_transport_label': outer_transport_label
+        }
+
     def simulate_qos_congestion(self, bottleneck=('R2','R3'), packet_counts=None, buffer_size=8):
         """Simulates interface congestion over a specified link under mixed EXP traffic.
         packet_counts: dict like {'VOICE': 5, 'VIDEO': 5, 'BEST_EFFORT': 10}

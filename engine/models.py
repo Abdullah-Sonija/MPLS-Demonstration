@@ -165,7 +165,15 @@ class Router:
         self.prefix=prefix
         self.routing_table={}
         self.nets={}
+        self.vrfs={}         # vrf_name -> VRF instance
+        self.vpn_labels={}   # inner_vpn_label -> {'vrf': str, 'interface': str, 'prefix': str}
         self.reset_labels()
+
+    def create_vrf(self, name: str, rd: str, export_rt: list = None, import_rt: list = None):
+        from .vpn import VRF
+        v = VRF(name, rd, export_rt, import_rt)
+        self.vrfs[v.name] = v
+        return v
     def reset_labels(self):
         self.local_labels={}
         self.bindings={}

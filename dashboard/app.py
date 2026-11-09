@@ -142,6 +142,29 @@ def rsvp_delete():
     if not ok:
         return jsonify({'error':msg}),400
     return jsonify({'message':msg,'topology':net.to_dict()})
+@app.route('/api/vpn/vrfs',methods=['GET'])
+def vpn_vrfs():
+    net.setup_sample_l3vpn()
+    vrf_list = []
+    for r_name, r in net.routers.items():
+        if hasattr(r, 'vrfs') and r.vrfs:
+            vrf_list.append({
+                'router': r_name,
+                'vrfs': [v.to_dict() for v in r.vrfs.values()]
+            })
+    return jsonify({'routers': vrf_list})
+@app.route('/api/vpn/send',methods=['POST'])
+def vpn_send():
+    d = request.get_json() or {}
+    src_pe = d.get('src_pe', 'R1')
+    vrf_name = d.get('vrf', 'RED')
+    dst_ip = d.get('dst_ip', '192.168.2.5')
+    ttl = int(d.get('ttl', 64))
+    net.setup_sample_l3vpn()
+    res = net.send_vpn(src_pe, vrf_name, dst_ip, ttl=ttl)
+    if not res.get('delivered'):
+        return jsonify({'error': res.get('reason')}), 400
+    return jsonify(res)
 @app.route('/api/qos/simulate-congestion',methods=['POST'])
 def qos_congestion():
     d = request.get_json() or {}

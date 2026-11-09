@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MPLS Simulator Dashboard</title>
+<script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
+<style>
+body{font-family:Arial,sans-serif;margin:0;background:#f4f6f8;color:#222}
+header{background:#1f3a5f;color:#fff;padding:12px 20px;font-size:20px}
+main{display:grid;grid-template-columns:2fr 1fr;gap:12px;padding:12px}
+.card{background:#fff;border-radius:8px;padding:12px;box-shadow:0 1px 4px rgba(0,0,0,.15);margin-bottom:12px}
+#net{height:420px;border:1px solid #ccd;margin-top:6px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{border:1px solid #ccc;padding:4px 6px;text-align:left}
+th{background:#e8edf3}
+button{padding:6px 12px;margin:2px;cursor:pointer}
+select,input{padding:5px}
+input[type=number]{width:60px}
+.row{margin:6px 0}
+.hint{font-size:12px;color:#555}
+.bar{height:18px;background:#2a7de1;color:#fff;font-size:12px;padding-left:4px;margin:3px 0;white-space:nowrap;overflow:hidden}
+.bar.ip{background:#d9822b}
+.legend span{display:inline-block;margin-right:14px;font-size:13px}
+.legend i{display:inline-block;width:12px;height:12px;margin-right:4px;vertical-align:middle}
+#log{height:110px;overflow:auto;font-family:monospace;font-size:12px;background:#111;color:#9f9;padding:6px}
+</style>
+</head>
+<body>
+<header>MPLS Simulator Dashboard</header>
+<main>
+<div>
+<div class="card"><b>Network topology</b> (click a router for its tables, click a link to fail or restore it)<div id="net"></div></div>
+<div class="card"><b>Lookup comparison for this network</b> (all router pairs, updates automatically)<div class="hint" id="statsinfo"></div><div id="statschart"></div><div id="statstable"></div></div>
+<div class="card"><b>Hop-by-hop trace</b><div id="trace"></div></div>
+<div class="card"><b>TTL demo (traceroute)</b><div class="hint">TTL is a counter on every packet. Each router that forwards the packet lowers it by 1. When a router would lower it to 0, it drops the packet and reports back "time exceeded". Traceroute uses this: it sends probes with TTL 1, 2, 3 and so on, and each probe dies one router further, so you learn the whole path.</div><div id="ttlout"></div></div>
+</div>
+<div>
+<div class="card"><b>Generate a network</b>
+<div class="row">Routers <input id="nr" type="number" min="2" max="20" value="6" onchange="syncLinks()"> Links <input id="nl" type="number" min="1" value="8"></div>
+<div class="row">Seed (optional) <input id="seed" type="text" size="8" placeholder="random"></div>
+<div class="hint" id="hint"></div>
+<button onclick="generate()">Generate network</button><button onclick="resetNet()">Sample network</button></div>
+<div class="card"><b>Send a packet</b>
+<div class="row">From <select id="src"></select> To <select id="dst"></select></div>
+<div class="row">Mode <select id="mode"><option value="mpls">MPLS</option><option value="ip">IP</option></select> TTL <input id="ttl" type="number" min="1" max="255" value="64"></div>
+<button onclick="sendPacket()">Send packet</button><button onclick="runTraceroute()">Run TTL demo</button></div>
+<div class="card"><b>This packet: lookup comparison</b><div id="cmp"></div></div>
+<div class="card"><b>Router tables</b><div id="tables">Click a router</div></div>
+<div class="card"><b>Event log</b><div id="log"></div></div>
+</div>
+</main>
+<script>
+let nodes,edges,topo,network
+const $=id=>document.getElementById(id)
+const NODE_COLOR={background:'#cfe2ff',border:'#1f3a5f'}
+const WARN={background:'#ffd966',border:'#b8860b'}
+const BAD={background:'#f4a0a0',border:'#b00000'}
+const GOOD={background:'#b7e4c7',border:'#2d6a4f'}
+function log(t){const d=$('log');d.innerHTML+=t+'<br>';d.scrollTop=d.scrollHeight}
+async function api(url,body){
+const opts=body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:undefined
+const r=await fetch(url,opts)
+return r.json()
+}
+function edgeId(a,b){return [a,b].sort().join('-')}
+function edgeCost(id){return topo.edges.find(e=>edgeId(e.from,e.to)===id).cost}
+function tbl(h,rows){return '<table><tr>'+h.map(x=>'<th>'+x+'</th>').join('')+'</tr>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</table><br>'}
+function draw(t){
+topo=t
+nodes=new vis.DataSet(t.nodes.map(n=>({id:n.id,label:n.id+'\n'+n.prefix,shape:'box',color:NODE_COLOR})))
+edges=new vis.DataSet(t.edges.map(e=>({id:edgeId(e.from,e.to),from:e.from,to:e.to,label:String(e.cost),color:{color:e.failed?'#cc0000':'#555555'},dashes:e.failed,width:2})))
+network=new vis.Network($('net'),{nodes:nodes,edges:edges},{physics:{stabilization:true}})
+network.on('click',onClick)
+}
+function updateEdges(t){
+t.edges.forEach(e=>edges.update({id:edgeId(e.from,e.to),label:String(e.cost),color:{color:e.failed?'#cc0000':'#555555'},dashes:e.failed,width:2}))
+}
+function fillSelects(t){
+$('src').innerHTML=t.nodes.map(n=>'<option>'+n.id+'</option>').join('')
+$('dst').innerHTML=$('src').innerHTML
+$('src').selectedIndex=0
+$('dst').selectedIndex=t.nodes.length-1
+}
+function clearPanels(){
+$('trace').innerHTML=''
+$('cmp').innerHTML=''
+$('ttlout').innerHTML=''
+$('tables').innerHTML='Click a router'
+}
+function syncLinks(){
+const n=parseInt($('nr').value)||2
+const lo=n-1
+const hi=n*(n-1)/2
+let m=parseInt($('nl').value)||lo
+$('nl').value=Math.min(Math.max(m,lo),hi)
+$('hint').textContent='For '+n+' routers, links must be between '+lo+' and '+hi+'. Same seed gives the same network.'
+}
+async function refreshStats(){
+const s=await api('/api/stats')
+drawStats(s)
+}
+function drawStats(s){
+if(!s.rows.length){
+$('statsinfo').textContent='No reachable router pairs in this network.'
+$('statschart').innerHTML=''
+$('statstable').innerHTML=''
+return
+}
+const cols=['#d9822b','#2a7de1','#2d9c5a']
+const names=['Plain IP: IP lookups','MPLS: IP lookups','MPLS: label lookups']
+const W=640
+const H=270
+const L=40
+const B=44
+const T=14
+const maxv=Math.max(1,...s.rows.map(r=>Math.max(r.ip_only,r.mpls_ip,r.mpls_label)))
+const gw=(W-L-10)/s.rows.length
+const bw=Math.min(gw/4,30)
+const y=v=>H-B-(v/maxv)*(H-B-T)
+let svg='<svg viewBox="0 0 '+W+' '+H+'" style="width:100%;max-width:'+W+'px">'
+for(let k=0;k<=4;k++){
+const v=maxv*k/4
+svg+='<line x1="'+L+'" x2="'+(W-5)+'" y1="'+y(v)+'" y2="'+y(v)+'" stroke="#ddd"/><text x="'+(L-5)+'" y="'+(y(v)+4)+'" font-size="11" text-anchor="end">'+(Math.round(v*10)/10)+'</text>'
+}
+s.rows.forEach((r,i)=>{
+const vals=[r.ip_only,r.mpls_ip,r.mpls_label]
+const x0=L+i*gw+gw/2-bw*1.5
+vals.forEach((v,j)=>{
+svg+='<rect x="'+(x0+j*bw)+'" y="'+y(v)+'" width="'+(bw-2)+'" height="'+(H-B-y(v))+'" fill="'+cols[j]+'"><title>'+names[j]+': '+v+'</title></rect>'
+})
+svg+='<text x="'+(L+i*gw+gw/2)+'" y="'+(H-B+16)+'" font-size="12" text-anchor="middle">'+r.hops+'</text>'
+})
+svg+='<text x="'+(W/2)+'" y="'+(H-8)+'" font-size="12" text-anchor="middle">Path length (number of hops)</text>'
+svg+='<text x="12" y="'+(H/2)+'" font-size="12" text-anchor="middle" transform="rotate(-90 12 '+(H/2)+')">Average lookups per packet</text></svg>'
+const legend='<div class="legend">'+names.map((n,j)=>'<span><i style="background:'+cols[j]+'"></i>'+n+'</span>').join('')+'</div>'
+$('statschart').innerHTML=svg+legend
+const t=s.totals
+$('statsinfo').textContent=s.routers+' routers, '+s.links+' active links, '+s.pairs+' reachable pairs'+(s.unreachable?' ('+s.unreachable+' unreachable)':'')+', average path '+s.avg_hops+' hops. Over all pairs, plain IP needs '+t.ip_only+' IP lookups; MPLS needs '+t.mpls_ip+' IP lookups plus '+t.mpls_label+' cheap label lookups, so '+s.ip_replaced_pct+'% of the IP lookups are replaced by label lookups.'
+$('statstable').innerHTML=tbl(['Hops','Pairs','Plain IP: IP lookups','MPLS: IP lookups','MPLS: label lookups'],s.rows.map(r=>[r.hops,r.pairs,r.ip_only,r.mpls_ip,r.mpls_label]))
+}
+function onClick(p){
+if(p.nodes.length){showRouter(p.nodes[0])}
+else if(p.edges.length){toggleLink(p.edges[0])}
+}
+async function showRouter(name){
+const r=await api('/api/router/'+name)
+let h='<b>'+r.name+' owns '+r.prefix+'</b><br><br>Routing table'
+h+=tbl(['Prefix','Next hop','Cost'],r.routing_table.map(x=>[x.fec,x.next_hop||'local',x.cost]))
+h+='LFIB (label table)'
+h+=tbl(['In','Action','Out','Next hop','FEC'],r.lfib.map(x=>[x.in_label,x.action,x.out_label??'-',x.next_hop,x.fec]))
+h+='FTN (ingress table)'
+h+=tbl(['FEC','Action','Label','Next hop'],r.ftn.map(x=>[x.fec,x.action,x.label??'-',x.next_hop]))
+$('tables').innerHTML=h
+}
+async function toggleLink(id){
+const parts=id.split('-')
+const e=topo.edges.find(x=>edgeId(x.from,x.to)===id)
+const res=await api('/api/link',{a:parts[0],b:parts[1],failed:!e.failed})
+const wasFailed=e.failed
+topo=res.topology
+updateEdges(topo)
+await refreshStats()
+log((wasFailed?'Restored ':'Failed ')+id+': '+res.stats.ldp_messages+' LDP messages, reconverged in '+res.stats.ms+' ms')
+}
+function showTrace(r){
+$('trace').innerHTML=tbl(['#','Router','Lookup','Action','In label','Out label','Next hop','TTL after'],r.hops.map((h,i)=>[i+1,h.router,h.lookup,h.action,h.in_label??'-',h.out_label??'-',h.next_hop||'-',h.ttl]))
+}
+function showCompare(res){
+const m=res.mpls
+const i=res.ip
+const mx=Math.max(m.ip_lookups,m.label_lookups,i.ip_lookups,1)
+const bar=(t,n,cls)=>'<div class="bar '+cls+'" style="width:'+Math.max(n/mx*100,30)+'%">'+t+': '+n+'</div>'
+$('cmp').innerHTML=bar('MPLS: IP lookups',m.ip_lookups,'')+bar('MPLS: label lookups',m.label_lookups,'')+bar('IP only: IP lookups',i.ip_lookups,'ip')
+}
+function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
+async function animate(r){
+for(const h of r.hops){
+nodes.update({id:h.router,color:h.action==='ttl-expired'?BAD:(h.action==='deliver'?GOOD:WARN)})
+if(h.next_hop){
+const id=edgeId(h.router,h.next_hop)
+const lab=h.out_label!==null?'label '+h.out_label:(h.action==='pop'?'popped':'IP')
+edges.update({id:id,color:{color:'#2a7de1'},width:5,label:'cost '+edgeCost(id)+' | '+lab+' | TTL '+h.ttl})
+}
+await sleep(800)
+}
+await sleep(1200)
+topo.nodes.forEach(n=>nodes.update({id:n.id,color:NODE_COLOR}))
+updateEdges(topo)
+}
+async function sendPacket(){
+const res=await api('/api/send',{src:$('src').value,dst:$('dst').value,ttl:$('ttl').value})
+if(res.error){log('Error: '+res.error);return}
+const mode=$('mode').value
+const r=res[mode]
+log('Packet '+$('src').value+' to '+res.dst_ip+' ('+mode+', TTL '+r.ttl_start+'): '+(r.delivered?'delivered, cost '+r.cost:'dropped, '+r.reason))
+showTrace(r)
+showCompare(res)
+await animate(r)
+}
+async function animateProbe(p){
+for(let i=0;i<p.path.length;i++){
+const last=i===p.path.length-1
+nodes.update({id:p.path[i],color:last?(p.status==='reached'?GOOD:BAD):WARN})
+if(i>0){edges.update({id:edgeId(p.path[i-1],p.path[i]),color:{color:'#2a7de1'},width:5})}
+await sleep(300)
+}
+await sleep(500)
+topo.nodes.forEach(n=>nodes.update({id:n.id,color:NODE_COLOR}))
+updateEdges(topo)
+}
+async function runTraceroute(){
+const res=await api('/api/traceroute',{src:$('src').value,dst:$('dst').value,mode:$('mode').value})
+if(res.error){log('Error: '+res.error);return}
+const msg=p=>p.status==='expired'?'TTL reached 0 at '+p.router+', it dropped the probe and sent "time exceeded" back':(p.status==='reached'?'Reached the destination':p.reason)
+$('ttlout').innerHTML=tbl(['Probe TTL','Probe ended at','What happened'],res.probes.map(p=>[p.ttl,p.router,msg(p)]))
+log('TTL demo '+$('src').value+' to '+res.dst_ip+' ('+$('mode').value+'): '+res.probes.length+' probes')
+for(const p of res.probes){await animateProbe(p)}
+}
+async function generate(){
+const res=await api('/api/generate',{routers:$('nr').value,links:$('nl').value,seed:$('seed').value})
+if(res.error){log('Error: '+res.error);return}
+draw(res.topology)
+fillSelects(res.topology)
+clearPanels()
+await refreshStats()
+log('Generated '+res.topology.nodes.length+' routers, '+res.topology.edges.length+' links, seed '+res.seed+' (type this seed to get the same network again)')
+}
+async function resetNet(){
+const t=await api('/api/reset',{})
+draw(t)
+fillSelects(t)
+clearPanels()
+await refreshStats()
+log('Sample network loaded')
+}
+async function init(){
+const t=await api('/api/topology')
+draw(t)
+fillSelects(t)
+syncLinks()
+await refreshStats()
+log('Network loaded')
+}
+init()
+</script>
+</body>
+</html>

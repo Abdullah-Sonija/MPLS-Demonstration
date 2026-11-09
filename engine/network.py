@@ -1,7 +1,7 @@
 import time
 import random
 import networkx as nx
-from .models import Router, Packet, MPLSHeader, RouterInterfaceQueue, IMPLICIT_NULL
+from .models import Router, Packet, MPLSHeader, RouterInterfaceQueue, RSVPTunnel, IMPLICIT_NULL
 class Network:
     def __init__(self):
         self.graph=nx.Graph()
@@ -9,20 +9,162 @@ class Network:
         self.failed=set()
         self.ldp_messages=0
         self.explicit={}
+        self.rsvp_tunnels={}
         self.timeline=[]
         self._te_label=100
+        self._rsvp_label=300
     def add_router(self,name,prefix):
         self.routers[name]=Router(name,prefix)
         self.graph.add_node(name)
-    def add_link(self,a,b,cost):
-        self.graph.add_edge(a,b,cost=cost)
+    def add_link(self,a,b,cost,capacity=100):
+        self.graph.add_edge(a,b,cost=cost,capacity=float(capacity),reserved=0.0)
     def active_graph(self):
         g=nx.Graph()
         g.add_nodes_from(self.graph.nodes)
         for a,b,d in self.graph.edges(data=True):
             if frozenset((a,b)) not in self.failed:
-                g.add_edge(a,b,cost=d['cost'])
+                g.add_edge(a,b,cost=d['cost'],capacity=d.get('capacity',100.0),reserved=d.get('reserved',0.0))
         return g
+    def link_available_bw(self,a,b):
+        if not self.graph.has_edge(a,b) or frozenset((a,b)) in self.failed:
+            return 0.0
+        d=self.graph[a][b]
+        return max(0.0, float(d.get('capacity',100.0)) - float(d.get('reserved',0.0)))
+    def reserve_link_bw(self,a,b,bw):
+        if self.graph.has_edge(a,b):
+            self.graph[a][b]['reserved'] = round(float(self.graph[a][b].get('reserved',0.0)) + float(bw), 2)
+    def release_link_bw(self,a,b,bw):
+        if self.graph.has_edge(a,b):
+            self.graph[a][b]['reserved'] = max(0.0, round(float(self.graph[a][b].get('reserved',0.0)) - float(bw), 2))
+    def cspf(self,src,dst,bandwidth,explicit_hops=None):
+        """Constrained Shortest Path First (CSPF) algorithm:
+        Prunes links with insufficient available bandwidth or failed state,
+        then calculates shortest path using link cost weights.
+        """
+        bw = float(bandwidth)
+        g = self.active_graph()
+        if explicit_hops:
+            # Validate explicit route object
+            path = list(explicit_hops)
+            for u, v in zip(path, path[1:]):
+                if not g.has_edge(u, v):
+                    return None, f"Link {u}-{v} does not exist or is failed"
+                avail = g[u][v].get('capacity',100.0) - g[u][v].get('reserved',0.0)
+                if avail < bw:
+                    return None, f"Link {u}-{v} has insufficient bandwidth ({avail}M available < {bw}M requested)"
+            return path, "OK"
+
+        valid_edges = []
+        for u, v, d in g.edges(data=True):
+            avail = d.get('capacity', 100.0) - d.get('reserved', 0.0)
+            if avail >= bw:
+                valid_edges.append((u, v))
+        
+        sub = g.edge_subgraph(valid_edges)
+        if not (sub.has_node(src) and sub.has_node(dst)) or not nx.has_path(sub, src, dst):
+            return None, f"CSPF: No path with at least {bw}M available bandwidth between {src} and {dst}"
+        
+        return nx.shortest_path(sub, src, dst, weight='cost'), "OK"
+
+    def signal_rsvp_tunnel(self, tunnel_id, src, dst, bandwidth, ero=None):
+        """Simulates RFC 3209 RSVP-TE signaling with downstream PATH and upstream RESV messages."""
+        tunnel_id = int(tunnel_id)
+        bw = float(bandwidth)
+        if tunnel_id in self.rsvp_tunnels:
+            return {'success': False, 'error': f"Tunnel ID {tunnel_id} already exists"}
+        if src not in self.routers or dst not in self.routers or src == dst:
+            return {'success': False, 'error': "Invalid source or destination router"}
+        
+        path, msg = self.cspf(src, dst, bw, explicit_hops=ero)
+        if not path:
+            return {'success': False, 'error': msg}
+
+        tunnel = RSVPTunnel(tunnel_id, src, dst, bw, ero=path)
+        k = len(path) - 1
+
+        # 1. Downstream PATH message traversal
+        for i in range(k):
+            u, v = path[i], path[i+1]
+            tunnel.messages.append({
+                'type': 'PATH',
+                'from': u,
+                'to': v,
+                'tunnel_id': tunnel_id,
+                'bandwidth': bw,
+                'ero_remaining': path[i+1:],
+                'detail': f"PATH: Requesting {bw}M bandwidth reservation along {path[i+1:]}"
+            })
+
+        # 2. Upstream RESV message traversal with label allocation and bandwidth reservation
+        allocated_in_labels = [None] * (k + 1)
+        # Egress router allocates implicit null (3) or delivers
+        for i in range(k - 1, 0, -1):
+            allocated_in_labels[i] = self._rsvp_label
+            self._rsvp_label += 1
+
+        fwd = {}
+        for i in range(k):
+            u, v = path[i], path[i+1]
+            # Reserve link bandwidth
+            self.reserve_link_bw(u, v, bw)
+            if i == 0:
+                out_lbl = allocated_in_labels[1] if k > 1 else None
+                fwd[u] = {'action': 'push' if out_lbl is not None else 'ip-forward', 'in': None, 'out': out_lbl, 'nh': v, 'lookup': 'IP'}
+                tunnel.labels[u] = fwd[u]
+            else:
+                out_lbl = allocated_in_labels[i+1]
+                fwd[u] = {'action': 'swap' if out_lbl is not None else 'pop', 'in': allocated_in_labels[i], 'out': out_lbl, 'nh': v, 'lookup': 'LABEL'}
+                tunnel.labels[u] = fwd[u]
+                # Also install into router's LFIB
+                if out_lbl is not None:
+                    self.routers[u].lfib[allocated_in_labels[i]] = ('swap', out_lbl, v, f"RSVP-{tunnel_id}")
+                else:
+                    self.routers[u].lfib[allocated_in_labels[i]] = ('pop', None, v, f"RSVP-{tunnel_id}")
+
+        fwd[path[k]] = {'action': 'deliver', 'in': None, 'out': None, 'nh': None, 'lookup': 'IP'}
+        tunnel.labels[path[k]] = fwd[path[k]]
+
+        # Record upstream RESV messages
+        for i in range(k, 0, -1):
+            u, v = path[i], path[i-1]
+            lbl = allocated_in_labels[i] if i < k else IMPLICIT_NULL
+            tunnel.messages.append({
+                'type': 'RESV',
+                'from': u,
+                'to': v,
+                'tunnel_id': tunnel_id,
+                'bandwidth': bw,
+                'label': lbl,
+                'detail': f"RESV: Allocated label {lbl}, reserved {bw}M on link {v}-{u}"
+            })
+
+        self.rsvp_tunnels[tunnel_id] = tunnel
+        self.explicit[(src, dst)] = {'path': list(path), 'fwd': fwd, 'tunnel_id': tunnel_id, 'type': 'rsvp'}
+        return {'success': True, 'tunnel': tunnel.to_dict(), 'path': path}
+
+    def teardown_rsvp_tunnel(self, tunnel_id):
+        """Tears down an RSVP tunnel, releasing reserved link bandwidth and cleaning up labels."""
+        tunnel_id = int(tunnel_id)
+        tunnel = self.rsvp_tunnels.get(tunnel_id)
+        if not tunnel:
+            return False, f"Tunnel {tunnel_id} not found"
+        
+        path = tunnel.ero
+        for u, v in zip(path, path[1:]):
+            self.release_link_bw(u, v, tunnel.bandwidth)
+        
+        # Remove forwarding LFIB entries
+        for r_name, spec in tunnel.labels.items():
+            in_lbl = spec.get('in')
+            if in_lbl and r_name in self.routers and in_lbl in self.routers[r_name].lfib:
+                del self.routers[r_name].lfib[in_lbl]
+
+        key = (tunnel.src, tunnel.dst)
+        if key in self.explicit and self.explicit[key].get('tunnel_id') == tunnel_id:
+            del self.explicit[key]
+
+        del self.rsvp_tunnels[tunnel_id]
+        return True, f"Tunnel {tunnel_id} torn down and bandwidth released"
     def compute_routes(self):
         g=self.active_graph()
         for r in self.routers.values():
@@ -340,9 +482,10 @@ class Network:
     def to_dict(self):
         return {
             'nodes':[{'id':n,'prefix':self.routers[n].prefix} for n in self.graph.nodes],
-            'edges':[{'from':a,'to':b,'cost':d['cost'],'failed':frozenset((a,b)) in self.failed} for a,b,d in self.graph.edges(data=True)],
+            'edges':[{'from':a,'to':b,'cost':d['cost'],'capacity':d.get('capacity',100.0),'reserved':d.get('reserved',0.0),'available':round(d.get('capacity',100.0)-d.get('reserved',0.0),2),'failed':frozenset((a,b)) in self.failed} for a,b,d in self.graph.edges(data=True)],
             'ldp_messages':self.ldp_messages,
-            'te':[{'src':k[0],'dst':k[1],'path':ex['path']} for k,ex in self.explicit.items()],
+            'te':[{'src':k[0],'dst':k[1],'path':ex['path'],'tunnel_id':ex.get('tunnel_id'),'type':ex.get('type','manual')} for k,ex in self.explicit.items()],
+            'rsvp_tunnels':[t.to_dict() for t in self.rsvp_tunnels.values()],
             'timeline':self.timeline,
         }
     def simulate_qos_congestion(self, bottleneck=('R2','R3'), packet_counts=None, buffer_size=8):

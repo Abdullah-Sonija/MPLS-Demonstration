@@ -371,12 +371,17 @@ details.gen .card-b{padding-top:0}
       </div>
       <p class="step-hint" id="stepHint" hidden>Step mode. Next and Back walk one hop. Space is Next, Shift+Space is Back. Enter sends.</p>
       <div class="field" style="margin-top:14px">
-        <label for="tepath">Traffic engineering LSP</label>
-        <input id="tepath" type="text" placeholder="R1-R5-R6-R4" spellcheck="false">
+        <label for="tepath">Traffic engineering LSP (Manual or RSVP-TE)</label>
+        <input id="tepath" type="text" placeholder="R1-R5-R6-R4 (or leave blank for CSPF)" spellcheck="false">
+      </div>
+      <div class="grid2" style="margin-top:6px">
+        <div class="field"><label for="rsvpBw">Bandwidth (Mbps)</label><input id="rsvpBw" type="number" min="1" max="100" value="20"></div>
+        <div class="field"><label for="rsvpId">Tunnel ID</label><input id="rsvpId" type="number" min="100" max="999" value="101"></div>
       </div>
       <div class="btns">
-        <button class="btn primary" onclick="setTe()">Force this path</button>
-        <button class="btn" onclick="clearTe()">Clear LSPs</button>
+        <button class="btn primary" onclick="signalRsvp()">Signal RSVP-TE (CSPF)</button>
+        <button class="btn" onclick="setTe()">Force manual path</button>
+        <button class="btn" onclick="clearTe()">Clear tunnels</button>
       </div>
       <p class="hint" id="teinfo" style="margin-top:8px">An explicit LSP overrides Dijkstra for MPLS packets from the first router to the last. Plain IP still follows the shortest path.</p>
 
@@ -834,6 +839,19 @@ async function sendPacket(){
   }
   play=null
   await animate(r)
+}
+async function signalRsvp(){
+  const src = $('src').value, dst = $('dst').value
+  const bw = parseFloat($('rsvpBw').value || 20)
+  const tid = parseInt($('rsvpId').value || 101)
+  const ero = $('tepath').value.trim() || null
+  const res = await api('/api/rsvp/create', {tunnel_id: tid, src: src, dst: dst, bandwidth: bw, ero: ero})
+  if(res.error){fail(res.error);return}
+  topo=res.topology;updateEdges(topo);updateChrome()
+  const p = res.result.path.join(' → ')
+  $('teinfo').textContent=`RSVP-TE Tunnel ${tid} signaled via CSPF: ${p} (${bw}M bandwidth reserved). PATH & RESV messages recorded.`
+  log($('teinfo').textContent, 'ok');toast('RSVP-TE Tunnel signaled', 'ok')
+  if(selected)showRouter(selected)
 }
 async function setTe(){
   const res=await api('/api/te',{path:$('tepath').value})

@@ -96,6 +96,30 @@ class Packet:
             return self.labels.pop()
         return None
 
+class RSVPTunnel:
+    """Represents an active RSVP-TE Traffic Engineering tunnel (RFC 3209)."""
+    def __init__(self, tunnel_id: int, src: str, dst: str, bandwidth: float, ero: list = None):
+        self.tunnel_id = tunnel_id
+        self.src = src
+        self.dst = dst
+        self.bandwidth = float(bandwidth)
+        self.ero = ero or []
+        self.labels = {}  # router -> {'in_label': int, 'out_label': int, 'next_hop': str}
+        self.status = 'up'
+        self.messages = []  # PATH and RESV message sequence records
+
+    def to_dict(self) -> dict:
+        return {
+            'tunnel_id': self.tunnel_id,
+            'src': self.src,
+            'dst': self.dst,
+            'bandwidth': self.bandwidth,
+            'ero': self.ero,
+            'status': self.status,
+            'messages': self.messages
+        }
+
+
 class RouterInterfaceQueue:
     """Simulates egress link interface buffering with 8 DiffServ priority queues (EXP 0..7).
     Implements Strict Priority (SP) scheduling and tail-drop buffer limits under congestion.

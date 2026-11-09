@@ -113,6 +113,35 @@ def te():
     short=net.send(path[0],ip,'mpls',use_te=False)
     forced=net.send(path[0],ip,'mpls',use_te=True)
     return jsonify({'topology':net.to_dict(),'shortest_path':short['path'],'shortest_cost':short['cost'],'forced_path':forced['path'],'forced_cost':forced['cost'],'forced_ok':forced['delivered']})
+@app.route('/api/rsvp/tunnels',methods=['GET'])
+def rsvp_tunnels():
+    return jsonify({'tunnels':[t.to_dict() for t in net.rsvp_tunnels.values()]})
+@app.route('/api/rsvp/create',methods=['POST'])
+def rsvp_create():
+    d=request.get_json() or {}
+    tid=d.get('tunnel_id', 101)
+    src=d.get('src')
+    dst=d.get('dst')
+    bw=d.get('bandwidth', 10)
+    ero=d.get('ero')
+    if isinstance(ero, str) and ero.strip():
+        ero=[p.strip() for p in ero.replace('>','-').replace(',','-').split('-') if p.strip()]
+    elif not isinstance(ero, list):
+        ero=None
+    res=net.signal_rsvp_tunnel(tid, src, dst, bw, ero=ero)
+    if not res.get('success'):
+        return jsonify({'error':res.get('error')}),400
+    return jsonify({'result':res, 'topology':net.to_dict()})
+@app.route('/api/rsvp/delete',methods=['POST'])
+def rsvp_delete():
+    d=request.get_json() or {}
+    tid=d.get('tunnel_id')
+    if tid is None:
+        return jsonify({'error':'tunnel_id required'}),400
+    ok,msg=net.teardown_rsvp_tunnel(tid)
+    if not ok:
+        return jsonify({'error':msg}),400
+    return jsonify({'message':msg,'topology':net.to_dict()})
 @app.route('/api/qos/simulate-congestion',methods=['POST'])
 def qos_congestion():
     d = request.get_json() or {}

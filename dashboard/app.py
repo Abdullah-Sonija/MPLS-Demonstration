@@ -1,6 +1,6 @@
 import os,sys,random
 sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from flask import Flask,jsonify,request,send_from_directory
+from flask import Flask,jsonify,request,send_from_directory,send_file
 from engine.topology import build_sample_network,build_random_network
 app=Flask(__name__,static_folder='static')
 net=build_sample_network()
@@ -14,9 +14,20 @@ def parse_ttl(value):
     return t
 def dst_ip_of(name):
     return net.routers[name].prefix.split('/')[0].rsplit('.',1)[0]+'.5'
+def watch_of(d):
+    src,dst=d.get('src'),d.get('dst')
+    if src in net.routers and dst in net.routers and src!=dst:
+        return (src,dst)
+    return None
 @app.route('/')
 def index():
     return send_from_directory(app.static_folder,'index.html')
+@app.route('/download/MPLS-SIMULATOR-features.zip')
+def download_project():
+    path=os.environ.get('PROJECT_ZIP','/workspace/artifacts/MPLS-SIMULATOR-features.zip')
+    if not os.path.isfile(path):
+        return jsonify({'error':'zip not found'}),404
+    return send_file(path,as_attachment=True,download_name='MPLS-SIMULATOR-features.zip')
 @app.route('/api/topology')
 def topology():
     return jsonify(net.to_dict())
@@ -57,7 +68,7 @@ def send():
     except ValueError as e:
         return jsonify({'error':str(e)}),400
     ip=dst_ip_of(dst)
-    return jsonify({'dst_ip':ip,'mpls':net.send(src,ip,'mpls',ttl),'ip':net.send(src,ip,'ip',ttl)})
+    return jsonify({'dst_ip':ip,'mpls':net.send(src,ip,'mpls',ttl,use_te=True),'ip':net.send(src,ip,'ip',ttl)})
 @app.route('/api/traceroute',methods=['POST'])
 def traceroute():
     d=request.get_json()
@@ -67,7 +78,7 @@ def traceroute():
     if src not in net.routers or dst not in net.routers or mode not in ('mpls','ip'):
         return jsonify({'error':'unknown router or mode'}),400
     ip=dst_ip_of(dst)
-    return jsonify({'dst_ip':ip,'probes':net.traceroute(src,ip,mode)})
+    return jsonify({'dst_ip':ip,'probes':net.traceroute(src,ip,mode,use_te=(mode=='mpls'))})
 @app.route('/api/link',methods=['POST'])
 def link():
     d=request.get_json()
@@ -75,12 +86,43 @@ def link():
     b=d.get('b')
     if not net.graph.has_edge(a,b):
         return jsonify({'error':'no such link'}),400
-    stats=net.fail_link(a,b) if d.get('failed') else net.restore_link(a,b)
+    w=watch_of(d)
+    stats=net.fail_link(a,b,w) if d.get('failed') else net.restore_link(a,b,w)
     return jsonify({'stats':stats,'topology':net.to_dict()})
+@app.route('/api/te',methods=['POST'])
+def te():
+    d=request.get_json() or {}
+    if d.get('clear'):
+        net.clear_explicit()
+        return jsonify({'topology':net.to_dict()})
+    raw=d.get('path') or ''
+    if isinstance(raw,str):
+        path=[p.strip() for p in raw.replace('>', '-').replace(',', '-').split('-') if p.strip()]
+    else:
+        path=[str(p).strip() for p in raw]
+    try:
+        net.set_explicit(path)
+    except ValueError as e:
+        return jsonify({'error':str(e)}),400
+    ip=dst_ip_of(path[-1])
+    short=net.send(path[0],ip,'mpls',use_te=False)
+    forced=net.send(path[0],ip,'mpls',use_te=True)
+    return jsonify({'topology':net.to_dict(),'shortest_path':short['path'],'shortest_cost':short['cost'],'forced_path':forced['path'],'forced_cost':forced['cost'],'forced_ok':forced['delivered']})
+@app.route('/api/load',methods=['POST'])
+def load():
+    d=request.get_json() or {}
+    try:
+        n=int(d.get('count') or 40)
+    except (TypeError,ValueError):
+        return jsonify({'error':'Count must be a whole number'}),400
+    if n<1 or n>500:
+        return jsonify({'error':'Count must be between 1 and 500'}),400
+    return jsonify(net.load_test(n))
 @app.route('/api/reset',methods=['POST'])
 def reset():
     global net
     net=build_sample_network()
     return jsonify(net.to_dict())
 if __name__=='__main__':
-    app.run(debug=True)
+    port=int(os.environ.get('PORT','5000'))
+    app.run(host='0.0.0.0',port=port,debug=os.environ.get('PORT') is None)

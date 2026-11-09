@@ -1,56 +1,63 @@
-# MPLS Demonstration & Simulation
+# MPLS Demonstration & Simulation (Version 2)
 
-An interactive educational simulator comparing traditional **IP Routing (Hop-by-Hop Longest Prefix Match)** and **MPLS (Multi-Protocol Label Switching)**.
+An interactive, educational network simulator comparing traditional **IP Routing (Hop-by-Hop Longest Prefix Match)** and **MPLS (Multi-Protocol Label Switching)**.
 
-The project demonstrates core concepts of MPLS, including **LDP (Label Distribution Protocol)**, **PHP (Penultimate Hop Popping)**, label operations (`push`, `swap`, `pop`), failure rerouting/convergence, TTL propagation/expiration, and lookup overhead comparisons.
+The project demonstrates core concepts of MPLS, including **RFC 3032 32-bit Shim Header encoding**, **LDP (Label Distribution Protocol)**, **PHP (Penultimate Hop Popping)**, label operations (`push`, `swap`, `pop`), **Traffic Engineering (Explicit LSPs)**, **Quality of Service (QoS / EXP bits)**, failure rerouting/convergence tracking, TTL expiration, and lookup overhead comparisons.
 
-> **Status: **Work in Progress (Basic Functionality Working)**  
-> The core simulation engine, CLI demos, performance plotting, and basic web visualization dashboard are functional. Further features and UI polish are under active development.
+> **Status:** 🚀 **Version 2 Active**  
+> Complete with an interactive dashboard, step-by-step animation controls, live 32-bit shim header inspection, traffic engineering explicit paths, QoS DiffServ traffic classes, and automated test coverage.
 
 ---
 
-## Key Features
+## 🌟 Key Features
 
 - **Dual Forwarding Engine:**
   - **Traditional IP Forwarding:** Demonstrates longest prefix matching (LPM) at every intermediate hop.
   - **MPLS Forwarding:** Demonstrates ingress label push, core label swapping via LFIB, and penultimate hop popping (PHP) using `IMPLICIT_NULL (3)`.
+- **RFC 3032 32-bit MPLS Shim Header:**
+  - Formal bit-level header structure: `Label (20 bits)` | `Traffic Class / EXP (3 bits)` | `Bottom of Stack S (1 bit)` | `TTL (8 bits)`.
+  - Bitwise packing (`to_int`) and decoding (`from_int`) with hex export (e.g. `0x00012B3F`).
+- **Quality of Service (QoS / EXP Bits):**
+  - DiffServ traffic classification: `VOICE` (EXP 5 - EF Strict Priority), `VIDEO` (EXP 4 - AF41), and `BEST_EFFORT` (EXP 0 - BE).
+  - Interactive traffic class selector in the dashboard with live TC inspection in the header widget.
+- **Traffic Engineering (Explicit LSPs):**
+  - Manually configure non-shortest explicit label-switched paths (e.g., `R1 - R5 - R6 - R4`) that bypass default Dijkstra IGP routing.
+  - Comparison of forced vs. shortest path costs and hops.
 - **Control Plane & Signaling:**
-  - Shortest path route calculation using Dijkstra's algorithm.
-  - LDP (Label Distribution Protocol) simulation with downstream-unsolicited label advertisements and message counting.
-  - Convergence statistics tracking time (ms) and LDP message counts.
+  - Dijkstra shortest path route computation.
+  - Downstream-unsolicited LDP label distribution with message counting.
+  - Real-time convergence timeline logging latency (ms) and route change tracking.
 - **Dynamic Topology & Fault Tolerance:**
-  - Preconfigured 6-router topology.
-  - Random topology generator (configurable router count, links, and random seed).
-  - Dynamic link failure and restoration with automatic re-convergence.
-- **Diagnostics & Visualization:**
-  - Hop-by-hop packet inspection (`in_label`, `out_label`, `action`, `next_hop`, `ttl`).
-  - MPLS and IP Traceroute simulator.
-  - Lookup overhead benchmarking (`plots.py` generates lookup comparison graphs).
-  - Interactive Flask & HTML/JS web dashboard for visual testing.
+  - Preconfigured 6-router topology + random topology generator (custom router count, links, and random seeds).
+  - Click-to-fail and click-to-restore links with automatic re-convergence.
+- **Interactive Visualization & Animation:**
+  - **Step-by-Step Playback:** Walk forward (`Next` / `Space`) and backward (`Back` / `Shift+Space`) through hops.
+  - **Live Shim Header Inspector:** Visualizes label changes, TC, S bit, and TTL at each router.
+  - Bulk load test generator (up to 500 packets) calculating IP lookup replacement percentages.
 
 ---
 
-## Project Structure
+## 📁 Project Structure
 
 ```text
 MPLS-Demonstration/
 ├── engine/                 # Core network simulation engine
-│   ├── models.py           # Packet, Router, LFIB, and FIB data structures
-│   ├── network.py          # Network topology, Dijkstra routing, LDP, and forwarding
-│   └── topology.py         # Sample topology (6 routers) & random graph generator
+│   ├── models.py           # MPLSHeader (RFC 3032), Packet, Router, and QoS classes
+│   ├── network.py          # Dijkstra, LDP, Explicit LSPs, forwarding, and failure handling
+│   └── topology.py         # 6-router sample network & random graph generator
 ├── dashboard/              # Web-based interactive dashboard
-│   ├── app.py              # Flask backend exposing REST APIs
-│   └── static/             # Frontend assets (index.html, network visualization)
+│   ├── app.py              # Flask backend exposing REST APIs (/api/send, /api/te, /api/load)
+│   └── static/             # Modern frontend (index.html, vis-network, themes, step animation)
 ├── tests/                  # Automated test suite (pytest)
-│   └── test_engine.py      # Unit tests for routing, labels, TTL, and failure recovery
-├── demo.py                 # Quick CLI demonstration script
-├── plots.py                # Generates lookup comparison plot (lookups.png)
+│   ├── test_engine.py      # Tests for routing, labels, TTL, bit boundaries, and recovery
+│   └── test_qos.py         # Tests for DiffServ mapping, EXP bits, and QoS forwarding
+├── plan/                   # Technical roadmaps and feature implementation plans
 └── requirements.txt        # Python dependencies
 ```
 
 ---
 
-## Getting Started & How to Run
+## 🚀 Getting Started & How to Run
 
 ### 1. Prerequisites
 
@@ -78,17 +85,19 @@ source venv/bin/activate
 
 ### 3. Install Dependencies
 
-Install the required packages (`Flask`, `networkx`, `matplotlib`, and `pytest`):
+Install the required packages from `requirements.txt`:
 
 ```bash
-pip install flask networkx matplotlib pytest
+pip install -r requirements.txt
 ```
+
+*(Requirements: `flask`, `networkx`, `matplotlib`, `pytest`)*
 
 ---
 
-## Running the Project
+## 🎮 Running the Project
 
-### Option A: Interactive Web Dashboard (Recommended)
+### Interactive Web Dashboard
 
 Start the Flask development server:
 
@@ -101,52 +110,29 @@ Then open your browser and navigate to:
 http://127.0.0.1:5000/
 ```
 
-**What you can do in the dashboard:**
-- Visualize the active router topology and links.
-- Send packets between routers using either MPLS or Traditional IP.
-- Run traceroutes with TTL analysis.
-- Click on links to simulate link failures and observe real-time dynamic rerouting.
-- Inspect FIB, LFIB, and label binding tables for any router.
-- Generate custom random topologies.
+**Dashboard Features to Try:**
+1. **Send a Packet with QoS:**
+   - Select Source and Destination routers.
+   - Choose a **Traffic class** (`Voice (EXP 5)`, `Video (EXP 4)`, or `Best Effort (EXP 0)`).
+   - Click **Send packet** and watch the live **32-bit shim header widget** update the `TC` box and `raw_hex` value!
+2. **Step Animation Mode:**
+   - Toggle Animation from **Play** to **Step**.
+   - Use the `Next` / `Back` buttons (or press `Space` on your keyboard) to step through each router hop individually.
+3. **Simulate Link Failures:**
+   - Click on any active link in the graph to fail it.
+   - Observe the real-time re-convergence, updated LDP message counter, and timeline entry.
+4. **Traffic Engineering LSP:**
+   - Go to the **Traffic engineering LSP** card.
+   - Enter an explicit path (e.g. `R1 - R5 - R6 - R4`) and click **Set explicit LSP**.
+   - Send an MPLS packet and see it follow your forced path instead of the shortest path.
+5. **Run Bulk Load Test:**
+   - Simulate 40+ random packet pairs to measure lookup savings and hop statistics.
 
 ---
 
-### Option B: Quick CLI Demo
+### Running Automated Tests
 
-Run the standalone CLI script to observe forwarding path, label operations, lookup statistics, and link failure recovery:
-
-```bash
-python demo.py
-```
-
-**Example Output:**
-```text
-ip ['R1', 'R2', 'R3', 'R4'] ip lookups 4 label lookups 0 cost 3
-  {'router': 'R1', 'action': 'forward', 'lookup': 'IP', ...}
-  {'router': 'R2', 'action': 'forward', 'lookup': 'IP', ...}
-mpls ['R1', 'R2', 'R3', 'R4'] ip lookups 2 label lookups 2 cost 3
-  {'router': 'R1', 'action': 'push', 'lookup': 'IP', 'out_label': 17, ...}
-  {'router': 'R2', 'action': 'swap', 'lookup': 'LABEL', 'in_label': 17, 'out_label': 18, ...}
-  {'router': 'R3', 'action': 'pop', 'lookup': 'LABEL', 'in_label': 18, 'out_label': None, ...}
-  {'router': 'R4', 'action': 'deliver', 'lookup': 'IP', ...}
-```
-
----
-
-### Option C: Benchmark & Generate Lookup Plots
-
-To compare the number of IP lookups vs. label lookups across various path lengths:
-
-```bash
-python plots.py
-```
-This generates and saves `lookups.png` in the project root directory.
-
----
-
-### Option D: Run Unit Tests
-
-Execute the automated test suite to verify the simulation engine:
+Run the full pytest suite (all 22 tests):
 
 ```bash
 python -m pytest
@@ -154,20 +140,21 @@ python -m pytest
 
 ---
 
-## Roadmap / Ongoing Work
+## 🛣️ Roadmap & Feature Status
 
 - [x] Basic IP & MPLS packet forwarding engine.
 - [x] Shortest path calculation (Dijkstra) & LDP label distribution.
 - [x] Penultimate Hop Popping (PHP) implementation.
 - [x] Link failure, convergence time, and re-routing.
-- [x] Web dashboard prototype.
-- [ ] RSVP-TE (Traffic Engineering) & Explicit Route Objects (ERO).
-- [ ] MPLS L3VPN / BGP integration simulation.
-- [ ] Enhanced animated packet flow visualization in the frontend.
-- [ ] Quality of Service (QoS / EXP bits) handling.
+- [x] RFC 3032 32-bit MPLS Shim Header with bitwise encoding.
+- [x] Quality of Service (QoS / EXP bits) handling & dashboard selector.
+- [x] Step-by-step packet inspection animation & live shim widget.
+- [x] Traffic Engineering explicit path forcing (`set_explicit`).
+- [ ] RSVP-TE signaling (`PATH`/`RESV` messages) & CSPF bandwidth constraints.
+- [ ] MPLS L3VPN / BGP integration simulation (RFC 4364 VRFs & 2-label stack).
 
 ---
 
-## License
+## 📜 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License.

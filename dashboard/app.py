@@ -68,7 +68,12 @@ def send():
     except ValueError as e:
         return jsonify({'error':str(e)}),400
     ip=dst_ip_of(dst)
-    return jsonify({'dst_ip':ip,'mpls':net.send(src,ip,'mpls',ttl,use_te=True),'ip':net.send(src,ip,'ip',ttl)})
+    tc = d.get('traffic_class', 'BEST_EFFORT')
+    return jsonify({
+        'dst_ip': ip,
+        'mpls': net.send(src, ip, 'mpls', ttl, use_te=True, traffic_class=tc),
+        'ip': net.send(src, ip, 'ip', ttl, traffic_class=tc)
+    })
 @app.route('/api/traceroute',methods=['POST'])
 def traceroute():
     d=request.get_json()
@@ -108,6 +113,13 @@ def te():
     short=net.send(path[0],ip,'mpls',use_te=False)
     forced=net.send(path[0],ip,'mpls',use_te=True)
     return jsonify({'topology':net.to_dict(),'shortest_path':short['path'],'shortest_cost':short['cost'],'forced_path':forced['path'],'forced_cost':forced['cost'],'forced_ok':forced['delivered']})
+@app.route('/api/qos/simulate-congestion',methods=['POST'])
+def qos_congestion():
+    d = request.get_json() or {}
+    counts = d.get('counts')
+    buffer_size = int(d.get('buffer_size', 8))
+    res = net.simulate_qos_congestion(packet_counts=counts, buffer_size=buffer_size)
+    return jsonify(res)
 @app.route('/api/load',methods=['POST'])
 def load():
     d=request.get_json() or {}

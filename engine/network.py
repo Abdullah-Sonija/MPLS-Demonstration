@@ -1,7 +1,7 @@
 import time
 import random
 import networkx as nx
-from .models import Router,Packet,IMPLICIT_NULL
+from .models import Router, Packet, MPLSHeader, RouterInterfaceQueue, IMPLICIT_NULL
 class Network:
     def __init__(self):
         self.graph=nx.Graph()
@@ -138,10 +138,11 @@ class Network:
         return self.explicit[(path[0],path[k])]
     def clear_explicit(self):
         self.explicit.clear()
-    def _shim(self,label,ttl,tc=0):
+    def _shim(self,label,ttl,tc=0,s=1):
         if label is None:
             return None
-        return {'label':int(label),'tc':int(tc),'s':1,'ttl':int(ttl)}
+        hdr = MPLSHeader(label=int(label), tc=int(tc), s=1 if s else 0, ttl=int(ttl))
+        return hdr.to_dict()
     def _finish(self,delivered,reason,hops,counts,mode,ttl,at,te,shortest):
         path=[h['router'] for h in hops]
         cost=sum(self.graph[a][b]['cost'] for a,b in zip(path,path[1:])) if len(path)>1 else 0
@@ -199,44 +200,50 @@ class Network:
                 best=r.name
                 best_len=net.prefixlen
         return best
-    def send(self,src,dst_ip,mode='mpls',ttl=64,use_te=False):
+    def send(self,src,dst_ip,mode='mpls',ttl=64,use_te=False,traffic_class='BEST_EFFORT',exp=None):
         ex=None
         if mode=='mpls' and use_te:
             owner=self._owner(dst_ip)
             ex=self.explicit.get((src,owner)) if owner else None
         if ex:
-            shortest=self.send(src,dst_ip,'mpls',ttl,use_te=False)
+            shortest=self.send(src,dst_ip,'mpls',ttl,use_te=False,traffic_class=traffic_class,exp=exp)
             out=self._send_explicit(src,dst_ip,ttl,ex,mode)
             out['shortest_path']=shortest['path']
             out['shortest_cost']=shortest['cost']
             out['te']=True
             return out
-        pkt=Packet(src,dst_ip,ttl)
+        pkt=Packet(src,dst_ip,ttl,traffic_class=traffic_class,exp=exp)
         hops=[]
         counts={'ip':0,'label':0}
         current=src
+        pkt_exp=pkt.exp
         def result(delivered,reason,at=None):
             return self._finish(delivered,reason,hops,counts,mode,ttl,at,False,None)
         def expire(lookup):
-            hops.append({'router':current,'action':'ttl-expired','lookup':lookup,'in_label':None,'out_label':None,'next_hop':None,'ttl':0,'shim':None,'tc':0})
+            hops.append({'router':current,'action':'ttl-expired','lookup':lookup,'in_label':None,'out_label':None,'next_hop':None,'ttl':0,'shim':None,'tc':pkt_exp})
             return result(False,'TTL expired at '+current,current)
         while True:
             r=self.routers[current]
             if pkt.labels:
                 counts['label']+=1
-                in_label=pkt.labels[-1]
+                top=pkt.labels[-1]
+                in_label=top.label if isinstance(top,MPLSHeader) else top
                 entry=r.lfib.get(in_label)
                 if entry is None:
                     return result(False,'no label entry at '+current,current)
                 if pkt.ttl<=1:
                     return expire('LABEL')
                 action,out,nh,fec=entry
-                if action=='swap':
-                    pkt.labels[-1]=out
-                else:
-                    pkt.labels.pop()
                 pkt.ttl-=1
-                hops.append({'router':current,'action':action,'lookup':'LABEL','in_label':in_label,'out_label':out,'next_hop':nh,'ttl':pkt.ttl,'shim':self._shim(out,pkt.ttl),'tc':0})
+                if action=='swap':
+                    if isinstance(top,MPLSHeader):
+                        top.label=out
+                        top.ttl=pkt.ttl
+                    else:
+                        pkt.labels[-1]=out
+                else:
+                    pkt.pop_label()
+                hops.append({'router':current,'action':action,'lookup':'LABEL','in_label':in_label,'out_label':out,'next_hop':nh,'ttl':pkt.ttl,'shim':self._shim(out,pkt.ttl,tc=pkt_exp),'tc':pkt_exp})
                 current=nh
                 continue
             counts['ip']+=1
@@ -245,7 +252,7 @@ class Network:
                 return result(False,'no route at '+current,current)
             fec,(nh,c)=found
             if nh is None:
-                hops.append({'router':current,'action':'deliver','lookup':'IP','in_label':None,'out_label':None,'next_hop':None,'ttl':pkt.ttl,'shim':None,'tc':0})
+                hops.append({'router':current,'action':'deliver','lookup':'IP','in_label':None,'out_label':None,'next_hop':None,'ttl':pkt.ttl,'shim':None,'tc':pkt_exp})
                 return result(True,'delivered')
             if pkt.ttl<=1:
                 return expire('IP')
@@ -255,10 +262,10 @@ class Network:
             if mode=='mpls':
                 f=r.ftn.get(fec)
                 if f and f[0]=='push':
-                    pkt.labels.append(f[1])
+                    pkt.push_label(label=f[1],tc=pkt_exp,ttl=pkt.ttl)
                     action='push'
                     out=f[1]
-            hops.append({'router':current,'action':action,'lookup':'IP','in_label':None,'out_label':out,'next_hop':nh,'ttl':pkt.ttl,'shim':self._shim(out,pkt.ttl),'tc':0})
+            hops.append({'router':current,'action':action,'lookup':'IP','in_label':None,'out_label':out,'next_hop':nh,'ttl':pkt.ttl,'shim':self._shim(out,pkt.ttl,tc=pkt_exp),'tc':pkt_exp})
             current=nh
     def traceroute(self,src,dst_ip,mode='mpls',max_ttl=30,use_te=False):
         probes=[]
@@ -338,6 +345,59 @@ class Network:
             'te':[{'src':k[0],'dst':k[1],'path':ex['path']} for k,ex in self.explicit.items()],
             'timeline':self.timeline,
         }
+    def simulate_qos_congestion(self, bottleneck=('R2','R3'), packet_counts=None, buffer_size=8):
+        """Simulates interface congestion over a specified link under mixed EXP traffic.
+        packet_counts: dict like {'VOICE': 5, 'VIDEO': 5, 'BEST_EFFORT': 10}
+        buffer_size: interface queue capacity.
+        Returns detailed transmission order, queuing delays, and drop statistics.
+        """
+        counts = packet_counts or {'VOICE': 4, 'VIDEO': 6, 'BEST_EFFORT': 10}
+        q = RouterInterfaceQueue(max_buffer=buffer_size)
+        
+        # Ingest packets in mixed order
+        all_packets = []
+        pid = 1
+        for tc, n in counts.items():
+            for _ in range(n):
+                pkt = Packet('R1', '10.0.4.5', traffic_class=tc)
+                pkt.id = f"{tc}-{pid}"
+                pid += 1
+                all_packets.append(pkt)
+        
+        random.seed(42)
+        random.shuffle(all_packets)
+        
+        enqueued_log = []
+        for pkt in all_packets:
+            success, reason = q.enqueue(pkt)
+            enqueued_log.append({'id': pkt.id, 'tc': pkt.traffic_class, 'exp': pkt.exp, 'success': success, 'reason': reason})
+        
+        # Service packets with Strict Priority scheduler
+        served = []
+        order = 1
+        while True:
+            pkt = q.dequeue()
+            if not pkt:
+                break
+            served.append({
+                'order': order,
+                'id': getattr(pkt, 'id', 'unknown'),
+                'tc': pkt.traffic_class,
+                'exp': pkt.exp,
+                'priority': 'Strict Priority EF' if pkt.exp==5 else ('AF' if pkt.exp==4 else 'BE')
+            })
+            order += 1
+            
+        return {
+            'bottleneck': bottleneck,
+            'buffer_size': buffer_size,
+            'total_offered': len(all_packets),
+            'delivered': len(served),
+            'dropped': len(q.dropped_packets),
+            'dropped_details': [{'id': getattr(d['packet'], 'id', 'pkt'), 'tc': d['packet'].traffic_class, 'exp': d['packet'].exp, 'reason': d['reason']} for d in q.dropped_packets],
+            'served_order': served
+        }
+
     def router_info(self,name):
         r=self.routers[name]
         te=[]

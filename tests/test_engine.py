@@ -100,3 +100,73 @@ def test_lookup_stats_after_failure():
     assert st['unreachable']==10
     assert st['pairs']==20
     assert st['links']==6
+
+
+def test_mpls_header_32bit_encoding_and_decoding():
+    from engine.models import MPLSHeader
+    hdr = MPLSHeader(label=18, tc=5, s=1, ttl=63)
+    raw = hdr.to_int()
+    assert raw == 0x00012B3F
+    assert hdr.to_dict()['raw_hex'] == '0x00012B3F'
+
+    decoded = MPLSHeader.from_int(raw)
+    assert decoded.label == 18
+    assert decoded.tc == 5
+    assert decoded.s == 1
+    assert decoded.ttl == 63
+    assert decoded == hdr
+
+
+def test_mpls_header_field_boundaries():
+    from engine.models import MPLSHeader
+    max_hdr = MPLSHeader(label=0xFFFFF, tc=7, s=1, ttl=255)
+    assert max_hdr.to_int() == 0xFFFFFFFF
+    assert max_hdr.to_dict()['raw_hex'] == '0xFFFFFFFF'
+
+    overflow_hdr = MPLSHeader(label=0xFFFFFF, tc=15, s=2, ttl=300)
+    assert overflow_hdr.label == 0xFFFFF
+    assert overflow_hdr.tc == 7
+    assert overflow_hdr.s == 1
+    assert overflow_hdr.ttl == (300 & 0xFF)
+
+
+def test_mpls_header_int_equality_and_hashing():
+    from engine.models import MPLSHeader
+    hdr = MPLSHeader(label=25, tc=0, s=1, ttl=64)
+    assert hdr == 25
+    assert int(hdr) == 25
+    d = {25: 'success'}
+    assert d[hdr] == 'success'
+
+
+def test_packet_push_pop_header_stack():
+    from engine.models import Packet
+    pkt = Packet(src='R1', dst_ip='10.0.4.5', ttl=64)
+    h1 = pkt.push_label(label=100, tc=2, ttl=60)
+    assert h1.label == 100
+    assert h1.s == 1
+    assert h1.tc == 2
+    assert h1.ttl == 60
+    assert len(pkt.labels) == 1
+
+    h2 = pkt.push_label(label=200, tc=0, ttl=59)
+    assert h2.label == 200
+    assert h2.s == 0
+    assert len(pkt.labels) == 2
+
+    popped = pkt.pop_label()
+    assert popped.label == 200
+    assert len(pkt.labels) == 1
+    assert pkt.labels[0].label == 100
+
+
+def test_mpls_forwarding_includes_header_inspection():
+    net = build_sample_network()
+    r = net.send('R1', '10.0.4.5', 'mpls')
+    assert r['delivered']
+    hop_r1 = r['hops'][0]
+    assert hop_r1['action'] == 'push'
+    assert hop_r1['shim'] is not None
+    assert hop_r1['shim']['label'] == hop_r1['out_label']
+    assert hop_r1['shim']['s'] == 1
+    assert hop_r1['shim']['raw_hex'].startswith('0x')

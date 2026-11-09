@@ -343,6 +343,15 @@ details.gen .card-b{padding-top:0}
         <div class="field"><label for="ttl">Starting TTL</label><input id="ttl" type="number" min="1" max="255" value="64"></div>
       </div>
       <div class="grid2" style="margin-top:10px">
+        <div class="field" style="grid-column:1/-1"><label for="tcSel">Traffic class (QoS / EXP)</label>
+          <select id="tcSel">
+            <option value="BEST_EFFORT">Best Effort (EXP 0 - BE)</option>
+            <option value="VIDEO">Video Streaming (EXP 4 - AF41)</option>
+            <option value="VOICE">Voice / VoIP (EXP 5 - EF Strict Priority)</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid2" style="margin-top:10px">
         <div class="field" style="grid-column:1/-1"><span class="lbl">Animation</span>
           <div class="seg" id="playSeg"><button aria-pressed="true" data-v="play" onclick="setSeg('playSeg',this)">Play</button><button aria-pressed="false" data-v="step" onclick="setSeg('playSeg',this)">Step</button></div>
         </div>
@@ -808,7 +817,8 @@ function stepHop(dir){
   paintUpTo(play,i)
 }
 async function sendPacket(){
-  const res=await api('/api/send',{src:$('src').value,dst:$('dst').value,ttl:$('ttl').value})
+  const tcVal = $('tcSel') ? $('tcSel').value : 'BEST_EFFORT'
+  const res=await api('/api/send',{src:$('src').value,dst:$('dst').value,ttl:$('ttl').value,traffic_class:tcVal})
   if(res.error){fail(res.error);return}
   const m=mode(),r=res[m]
   const te=r.te?' explicit LSP':' '

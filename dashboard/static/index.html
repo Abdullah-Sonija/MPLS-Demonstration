@@ -489,7 +489,12 @@ function edgeId(a,b){return [a,b].sort().join('-')}
 function edgeCost(id){return topo.edges.find(e=>edgeId(e.from,e.to)===id).cost}
 function speed(){return parseFloat(document.querySelector('#speedSeg [aria-pressed="true"]').dataset.v)}
 function mode(){return document.querySelector('#modeSeg [aria-pressed="true"]').dataset.v}
-function setSeg(id,btn){document.querySelectorAll('#'+id+' button').forEach(b=>b.setAttribute('aria-pressed',b===btn))}
+function setSeg(id,btn){
+  document.querySelectorAll('#'+id+' button').forEach(b=>b.setAttribute('aria-pressed',b===btn))
+  if(id==='modeSeg'&&$('vpnRow')){
+    $('vpnRow').hidden = (btn.dataset.v !== 'vpn')
+  }
+}
 function setTab(name){
   ['trace','stats','ttl','time'].forEach(t=>{
     $('tab-'+t).setAttribute('aria-selected',t===name)
@@ -843,7 +848,7 @@ async function sendPacket(){
   const tcVal = $('tcSel') ? $('tcSel').value : 'BEST_EFFORT'
   const res=await api('/api/send',{src:$('src').value,dst:$('dst').value,ttl:$('ttl').value,traffic_class:tcVal})
   if(res.error){fail(res.error);return}
-  const m=mode(),r=res[m]
+  const r=res[m]
   const te=r.te?' explicit LSP':' '
   log('Packet '+$('src').value+' to '+res.dst_ip+' ('+(m==='mpls'?'MPLS':'plain IP')+te.trim()+', TTL '+r.ttl_start+'): '+(r.delivered?'delivered, cost '+r.cost:'dropped, '+r.reason)+(r.te&&r.shortest_path?' · shortest '+r.shortest_path.join('-')+' cost '+r.shortest_cost:''),r.delivered?'ok':'warn')
   showTrace(r);showResult(res,r);setTab('trace')

@@ -75,3 +75,4 @@ def test_unrouted_ip_fails_gracefully():
     res = net.send_vpn('R1', 'RED', '10.99.99.5')
     assert res['delivered'] is False
     assert 'No route' in res['reason']
+

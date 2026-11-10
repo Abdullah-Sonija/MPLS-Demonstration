@@ -43,8 +43,14 @@ def generate():
     try:
         n=int(d.get('routers'))
         m=int(d.get('links'))
-        seed=d.get('seed')
-        seed=int(seed) if seed not in (None,'') else random.randint(1,99999)
+        raw_seed=d.get('seed')
+        if raw_seed in (None, ''):
+            seed=random.randint(1,99999)
+        else:
+            try:
+                seed=int(raw_seed)
+            except (ValueError, TypeError):
+                seed=raw_seed
     except (TypeError,ValueError):
         return jsonify({'error':'Routers, links and seed must be whole numbers'}),400
     try:

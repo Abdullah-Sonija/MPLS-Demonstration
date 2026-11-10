@@ -96,3 +96,4 @@ def test_dashboard_api_endpoints_functional(client):
     })
     assert r_vpn_send.status_code == 200
     assert r_vpn_send.get_json()['delivered'] is True
+
